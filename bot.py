@@ -6,7 +6,7 @@ import asyncio
 import logging
 from io import BytesIO
 
-from telethon import TelegramClient, types
+from telethon import TelegramClient
 from telethon.sessions import StringSession
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -19,9 +19,9 @@ from telegram.ext import (
     filters,
 )
 
-# ==================================================
+# =====================================================
 # CONFIGURATION
-# ==================================================
+# =====================================================
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 API_ID = int(os.environ["API_ID"])
@@ -38,12 +38,11 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
-
 log = logging.getLogger(__name__)
 
-# ==================================================
-# TELETHON USER SESSION
-# ==================================================
+# =====================================================
+# TELEGRAM USER SESSION
+# =====================================================
 
 user_client = TelegramClient(
     StringSession(SESSION_STRING),
@@ -53,17 +52,18 @@ user_client = TelegramClient(
 
 source_lock = asyncio.Lock()
 
-# Temporary search results
+# Temporary story selection storage
 pending_stories = {}
 
-# ==================================================
+
+# =====================================================
 # AUTHORIZED USERS
-# ==================================================
+# =====================================================
 
 def load_users():
     try:
-        with open(USERS_FILE, "r", encoding="utf-8") as file:
-            return set(json.load(file))
+        with open(USERS_FILE, "r", encoding="utf-8") as f:
+            return set(json.load(f))
     except (FileNotFoundError, json.JSONDecodeError):
         return set()
 
@@ -72,12 +72,8 @@ authorized_users = load_users()
 
 
 def save_users():
-    with open(USERS_FILE, "w", encoding="utf-8") as file:
-        json.dump(
-            sorted(authorized_users),
-            file,
-            ensure_ascii=False,
-        )
+    with open(USERS_FILE, "w", encoding="utf-8") as f:
+        json.dump(sorted(authorized_users), f)
 
 
 def is_admin(user_id):
@@ -88,9 +84,9 @@ def has_access(user_id):
     return is_admin(user_id) or user_id in authorized_users
 
 
-# ==================================================
+# =====================================================
 # KEYBOARDS
-# ==================================================
+# =====================================================
 
 def contact_keyboard():
     return InlineKeyboardMarkup([
@@ -116,42 +112,23 @@ def authorized_keyboard():
                 "📩 Episode लेने के लिए मुझे Message करें",
                 url=f"https://t.me/{CONTACT_USERNAME.lstrip('@')}",
             )
-        ],
+        ]
     ])
 
 
-def result_keyboard(buttons):
-    keyboard = []
+# =====================================================
+# SOURCE MESSAGE SIGNATURE
+# =====================================================
 
-    for item in buttons:
-        keyboard.append([
-            InlineKeyboardButton(
-                text=item["label"][:60],
-                callback_data=f"story:{item['token']}",
-            )
-        ])
-
-    return InlineKeyboardMarkup(keyboard)
-
-
-# ==================================================
-# SOURCE BOT MESSAGE TRACKING
-# ==================================================
-
-def message_signature(message):
-    """
-    मैसेज का ऐसा विवरण बनाता है जिससे पता चले
-    कि नया मैसेज आया है या पुराना मैसेज Edit हुआ है।
-    """
-
+def get_signature(message):
     text = message.message or ""
 
-    button_texts = []
+    buttons = []
 
     if message.buttons:
         for row in message.buttons:
             for button in row:
-                button_texts.append(
+                buttons.append(
                     getattr(button, "text", "") or ""
                 )
 
@@ -164,7 +141,7 @@ def message_signature(message):
 
     return (
         text,
-        tuple(button_texts),
+        tuple(buttons),
         media_id,
         str(message.edit_date),
     )
@@ -173,26 +150,25 @@ def message_signature(message):
 async def get_source_snapshot():
     messages = await user_client.get_messages(
         SOURCE_BOT,
-        limit=20,
+        limit=30,
     )
 
     return {
-        message.id: message_signature(message)
+        message.id: get_signature(message)
         for message in messages
     }
 
 
-async def wait_for_source_update(
-    old_snapshot,
-    timeout=30,
-    ignore_ids=None,
-):
-    """
-    Source Bot से नया मैसेज या पुराने मैसेज का
-    Edited Version आने का इंतजार करता है।
-    """
+# =====================================================
+# WAIT FOR SEARCH RESULTS
+# =====================================================
 
-    ignore_ids = ignore_ids or set()
+async def wait_for_search_results(old_snapshot, timeout=40):
+    """
+    Source Bot के कई मैसेज चेक करता है।
+    जिस नए/Edited मैसेज में कहानी के बटन मिलें,
+    उसे सर्च रिज़ल्ट मानता है।
+    """
 
     end_time = asyncio.get_running_loop().time() + timeout
 
@@ -200,32 +176,22 @@ async def wait_for_source_update(
 
         messages = await user_client.get_messages(
             SOURCE_BOT,
-            limit=20,
+            limit=30,
         )
 
-        # नए मैसेज पहले खोजें
-        for message in reversed(messages):
-
-            if message.id in ignore_ids:
-                continue
-
-            if message.id not in old_snapshot:
-                return message
-
-        # फिर पुराने Edited मैसेज खोजें
         for message in messages:
 
-            if message.id in ignore_ids:
-                continue
-
             previous = old_snapshot.get(message.id)
+            current = get_signature(message)
 
-            if previous is None:
+            is_new = message.id not in old_snapshot
+            is_edited = previous is not None and current != previous
+
+            if not (is_new or is_edited):
                 continue
 
-            current = message_signature(message)
-
-            if current != previous:
+            # असली रिज़ल्ट मैसेज में बटन होने चाहिए
+            if message.buttons:
                 return message
 
         await asyncio.sleep(1)
@@ -233,48 +199,60 @@ async def wait_for_source_update(
     return None
 
 
-# ==================================================
-# SOURCE BOT SEARCH
-# ==================================================
+# =====================================================
+# WAIT FOR SELECTED STORY DETAILS
+# =====================================================
 
-async def search_story(query):
+async def wait_for_detail(old_snapshot, source_message_id, timeout=40):
+    """
+    बटन क्लिक होने के बाद नया या Edited डिटेल मैसेज खोजता है।
+    """
 
-    async with source_lock:
+    end_time = asyncio.get_running_loop().time() + timeout
 
-        try:
-            old_snapshot = await get_source_snapshot()
+    while asyncio.get_running_loop().time() < end_time:
 
-            await user_client.send_message(
-                SOURCE_BOT,
-                query,
-            )
+        messages = await user_client.get_messages(
+            SOURCE_BOT,
+            limit=30,
+        )
 
-            result = await wait_for_source_update(
-                old_snapshot,
-                timeout=35,
-            )
+        # पहले उसी मैसेज को चेक करो जिस पर बटन क्लिक किया
+        for message in messages:
 
-            if not result:
-                return None, "Source Bot से कोई रिजल्ट नहीं आया।"
+            if message.id == source_message_id:
 
-            return result, None
+                previous = old_snapshot.get(message.id)
+                current = get_signature(message)
 
-        except Exception as error:
+                if previous is not None and current != previous:
+                    return message
 
-            log.exception("Source search error")
+        # फिर बाकी नए या Edited मैसेज चेक करो
+        for message in messages:
 
-            return (
-                None,
-                f"Source Bot में समस्या आई: {str(error)[:200]}",
-            )
+            if message.id == source_message_id:
+                continue
+
+            previous = old_snapshot.get(message.id)
+            current = get_signature(message)
+
+            is_new = message.id not in old_snapshot
+            is_edited = previous is not None and current != previous
+
+            if is_new or is_edited:
+                return message
+
+        await asyncio.sleep(1)
+
+    return None
 
 
-# ==================================================
+# =====================================================
 # EXTRACT STORY BUTTONS
-# ==================================================
+# =====================================================
 
 def extract_story_buttons(message):
-
     choices = []
 
     if not message.buttons:
@@ -289,14 +267,18 @@ def extract_story_buttons(message):
             if not label:
                 continue
 
-            # केवल Callback Buttons को चुनने योग्य बनाएं।
-            # URL वाले बटन को कहानी का विकल्प न बनाएं।
+            # Back बटन को कहानी का विकल्प न बनाएं
+            if label.strip().lower() in (
+                "back",
+                "👈 back",
+                "⬅ back",
+            ):
+                continue
+
+            # URL बटन को कहानी का विकल्प न बनाएं
             raw_button = getattr(button, "button", None)
 
-            if not isinstance(
-                raw_button,
-                types.KeyboardButtonCallback,
-            ):
+            if getattr(raw_button, "url", None):
                 continue
 
             choices.append({
@@ -309,9 +291,41 @@ def extract_story_buttons(message):
     return choices
 
 
-# ==================================================
+# =====================================================
+# STORY SEARCH
+# =====================================================
+
+async def search_story(search_text):
+
+    async with source_lock:
+
+        try:
+            old_snapshot = await get_source_snapshot()
+
+            await user_client.send_message(
+                SOURCE_BOT,
+                search_text,
+            )
+
+            result = await wait_for_search_results(
+                old_snapshot,
+                timeout=40,
+            )
+
+            if not result:
+                return None, "Source Bot से कहानी के बटन नहीं मिले।"
+
+            return result, None
+
+        except Exception as error:
+            log.exception("Search error")
+
+            return None, f"सर्च में समस्या: {str(error)[:200]}"
+
+
+# =====================================================
 # SEND STORY DETAILS
-# ==================================================
+# =====================================================
 
 async def send_story_details(
     context,
@@ -346,9 +360,7 @@ async def send_story_details(
                     reply_markup=keyboard,
                 )
 
-                # यदि जानकारी बहुत लंबी है तो बाकी टेक्स्ट अलग भेजें
                 if len(caption) > 1024:
-
                     await context.bot.send_message(
                         chat_id=chat_id,
                         text=caption[1024:4096],
@@ -356,30 +368,14 @@ async def send_story_details(
 
                 return
 
-        if len(caption) <= 4096:
-
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=caption,
-                reply_markup=keyboard,
-            )
-
-        else:
-
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=caption[:4096],
-                reply_markup=keyboard,
-            )
-
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=caption[4096:8192],
-            )
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=caption[:4096],
+            reply_markup=keyboard,
+        )
 
     except Exception:
-
-        log.exception("Sending story details failed")
+        log.exception("Details sending error")
 
         await context.bot.send_message(
             chat_id=chat_id,
@@ -387,34 +383,34 @@ async def send_story_details(
         )
 
 
-# ==================================================
+# =====================================================
 # START COMMAND
-# ==================================================
+# =====================================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
         "नमस्ते! 👋\n\n"
         "कहानी का नाम लिखकर भेजें।\n"
-        "मैं उपलब्ध कहानियों के विकल्प दिखाऊँगा।\n\n"
-        "किसी एक विकल्प पर क्लिक करके उसकी जानकारी देखें।"
+        "मैं उपलब्ध कहानियों के बटन दिखाऊँगा।\n\n"
+        "अपनी पसंद की कहानी पर क्लिक करें।"
     )
 
 
-# ==================================================
-# MY ID COMMAND
-# ==================================================
+# =====================================================
+# MY ID
+# =====================================================
 
 async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
-        f"आपका Telegram User ID है:\n{update.effective_user.id}"
+        f"आपका Telegram User ID: {update.effective_user.id}"
     )
 
 
-# ==================================================
-# ADD USER COMMAND
-# ==================================================
+# =====================================================
+# ADD USER
+# =====================================================
 
 async def adduser(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
@@ -422,33 +418,28 @@ async def adduser(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if not context.args:
-
         await update.message.reply_text(
-            "उपयोग:\n/adduser USER_ID"
+            "उपयोग: /adduser USER_ID"
         )
         return
 
     try:
-
         new_id = int(context.args[0])
 
         authorized_users.add(new_id)
         save_users()
 
         await update.message.reply_text(
-            f"✅ User {new_id} को अनुमति मिल गई।"
+            f"✅ User {new_id} अधिकृत कर दिया गया।"
         )
 
     except ValueError:
-
-        await update.message.reply_text(
-            "❌ सही Telegram User ID डालें।"
-        )
+        await update.message.reply_text("सही User ID डालें।")
 
 
-# ==================================================
-# REMOVE USER COMMAND
-# ==================================================
+# =====================================================
+# REMOVE USER
+# =====================================================
 
 async def removeuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
@@ -456,14 +447,12 @@ async def removeuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if not context.args:
-
         await update.message.reply_text(
-            "उपयोग:\n/removeuser USER_ID"
+            "उपयोग: /removeuser USER_ID"
         )
         return
 
     try:
-
         user_id = int(context.args[0])
 
         authorized_users.discard(user_id)
@@ -474,15 +463,12 @@ async def removeuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     except ValueError:
-
-        await update.message.reply_text(
-            "❌ सही Telegram User ID डालें।"
-        )
+        await update.message.reply_text("सही User ID डालें।")
 
 
-# ==================================================
-# LIST AUTHORIZED USERS
-# ==================================================
+# =====================================================
+# LIST USERS
+# =====================================================
 
 async def users(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
@@ -490,44 +476,39 @@ async def users(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if not authorized_users:
-
         await update.message.reply_text(
             "अभी कोई अतिरिक्त अधिकृत यूज़र नहीं है।"
         )
         return
 
     user_list = "\n".join(
-        str(user_id)
-        for user_id in sorted(authorized_users)
+        str(uid) for uid in sorted(authorized_users)
     )
 
     await update.message.reply_text(
-        "अधिकृत यूज़र्स:\n\n" + user_list
+        "अधिकृत यूज़र:\n\n" + user_list
     )
 
 
-# ==================================================
-# STORY SEARCH MESSAGE
-# ==================================================
+# =====================================================
+# STORY SEARCH HANDLER
+# =====================================================
 
-async def story_search(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def story_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if not update.message or not update.message.text:
         return
 
-    query = update.message.text.strip()
+    search_text = update.message.text.strip()
 
-    if len(query) < 2:
+    if len(search_text) < 2:
         return
 
     status = await update.message.reply_text(
-        "🔎 कहानी खोज रहा हूँ... कृपया इंतज़ार करें।"
+        "🔎 कहानी खोज रहा हूँ..."
     )
 
-    result, error = await search_story(query)
+    result, error = await search_story(search_text)
 
     if error or not result:
 
@@ -536,34 +517,25 @@ async def story_search(
         )
         return
 
-    # Source Bot के रिजल्ट से सभी कहानी विकल्प निकालें
     choices = extract_story_buttons(result)
 
-    # यदि बटन नहीं मिले, हो सकता है सीधे डिटेल आई हो
     if not choices:
 
-        if result.message or result.photo:
-
-            await send_story_details(
-                context,
-                update.effective_chat.id,
-                update.effective_user.id,
-                result,
-            )
-
-            await status.delete()
-            return
-
         await status.edit_text(
-            "❌ Source Bot के रिजल्ट में क्लिक करने योग्य "
-            "कहानी के बटन नहीं मिले।"
+            "❌ सर्च रिज़ल्ट मिला, लेकिन उसमें कहानी के क्लिक करने वाले बटन नहीं मिले।"
         )
         return
 
-    # बटन की जानकारी सुरक्षित रखें
+    # अधिकतम 20 विकल्प दिखाएँ
+    choices = choices[:20]
+
+    keyboard = []
+
     for item in choices:
 
-        pending_stories[item["token"]] = {
+        token = item["token"]
+
+        pending_stories[token] = {
             "user_id": update.effective_user.id,
             "chat_id": update.effective_chat.id,
             "source_message_id": result.id,
@@ -572,26 +544,27 @@ async def story_search(
             "label": item["label"],
         }
 
-    keyboard = result_keyboard(choices)
+        keyboard.append([
+            InlineKeyboardButton(
+                text=item["label"][:60],
+                callback_data=f"story:{token}",
+            )
+        ])
 
     await status.edit_text(
-        "📚 कहानी के विकल्प मिल गए!\n\n"
+        "📚 ये कहानियाँ मिली हैं:\n\n"
         "जिस कहानी की जानकारी चाहिए, उस पर क्लिक करें:",
-        reply_markup=keyboard,
+        reply_markup=InlineKeyboardMarkup(keyboard),
     )
 
 
-# ==================================================
-# STORY BUTTON CLICK
-# ==================================================
+# =====================================================
+# STORY BUTTON CALLBACK
+# =====================================================
 
-async def story_choice(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
+async def story_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     query = update.callback_query
-
     await query.answer()
 
     data = query.data or ""
@@ -600,18 +573,15 @@ async def story_choice(
         return
 
     token = data.split(":", 1)[1]
-
     item = pending_stories.get(token)
 
     if not item:
 
         await query.edit_message_text(
-            "⌛ यह सर्च पुराना हो चुका है।\n"
-            "कहानी दोबारा सर्च करें।"
+            "⌛ यह सर्च पुराना हो चुका है। फिर से सर्च करें।"
         )
         return
 
-    # केवल वही व्यक्ति अपना चुना हुआ रिजल्ट खोल सकता है
     if query.from_user.id != item["user_id"]:
 
         await query.answer(
@@ -621,7 +591,7 @@ async def story_choice(
         return
 
     await query.edit_message_text(
-        f"⏳ {item['label']} की जानकारी प्राप्त कर रहा हूँ..."
+        f"⏳ {item['label']} की डिटेल प्राप्त कर रहा हूँ..."
     )
 
     try:
@@ -635,31 +605,29 @@ async def story_choice(
                 ids=item["source_message_id"],
             )
 
-            if not source_message:
+            if not source_message or not source_message.buttons:
 
                 await query.edit_message_text(
-                    "❌ Source Bot का सर्च रिजल्ट नहीं मिला।"
+                    "❌ Source Bot का सर्च रिज़ल्ट अब उपलब्ध नहीं है।"
                 )
                 return
 
-            # यूज़र के चुने हुए असली बटन पर क्लिक
+            # यूज़र के चुने हुए बटन पर क्लिक
             await source_message.click(
                 i=item["row"],
                 j=item["column"],
             )
 
-            # Source Bot नया मैसेज भेजे या पुराना Edit करे
-            detail = await wait_for_source_update(
+            detail = await wait_for_detail(
                 old_snapshot,
-                timeout=35,
-                ignore_ids=set(),
+                source_message_id=item["source_message_id"],
+                timeout=40,
             )
 
         if not detail:
 
             await query.edit_message_text(
-                "❌ कहानी का डिटेल पेज नहीं मिला।\n"
-                "कृपया दोबारा कोशिश करें।"
+                "❌ इस कहानी का डिटेल पेज नहीं मिला। दोबारा कोशिश करें।"
             )
             return
 
@@ -674,7 +642,7 @@ async def story_choice(
 
     except Exception as error:
 
-        log.exception("Story button click failed")
+        log.exception("Story selection error")
 
         await query.edit_message_text(
             "❌ कहानी खोलने में समस्या आई:\n"
@@ -682,16 +650,15 @@ async def story_choice(
         )
 
 
-# ==================================================
-# HEALTH SERVER FOR RENDER
-# ==================================================
+# =====================================================
+# RENDER HEALTH SERVER
+# =====================================================
 
 async def start_health_server():
 
     async def handle(reader, writer):
 
         try:
-
             await reader.read(1024)
 
             response = (
@@ -706,7 +673,6 @@ async def start_health_server():
             await writer.drain()
 
         finally:
-
             writer.close()
             await writer.wait_closed()
 
@@ -723,17 +689,17 @@ async def start_health_server():
     return server
 
 
-# ==================================================
-# MAIN
-# ==================================================
+# =====================================================
+# MAIN FUNCTION
+# =====================================================
 
 async def main():
 
-    log.info("Connecting Source Bot session...")
+    log.info("Connecting Source Bot...")
 
     await user_client.start()
 
-    log.info("Source Bot session connected.")
+    log.info("Source Bot connected.")
 
     application = (
         Application.builder()
@@ -741,7 +707,6 @@ async def main():
         .build()
     )
 
-    # Commands
     application.add_handler(
         CommandHandler("start", start)
     )
@@ -762,7 +727,6 @@ async def main():
         CommandHandler("users", users)
     )
 
-    # Story selection buttons
     application.add_handler(
         CallbackQueryHandler(
             story_choice,
@@ -770,7 +734,6 @@ async def main():
         )
     )
 
-    # Story search
     application.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND,
@@ -784,14 +747,12 @@ async def main():
 
     server = await start_health_server()
 
-    log.info("Story Details Bot started successfully.")
+    log.info("StoryDetailsBot is running.")
 
     try:
-
         await asyncio.Event().wait()
 
     finally:
-
         server.close()
         await server.wait_closed()
 
@@ -803,5 +764,4 @@ async def main():
 
 
 if __name__ == "__main__":
-
     asyncio.run(main())
