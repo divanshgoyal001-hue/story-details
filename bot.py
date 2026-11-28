@@ -1,282 +1,264 @@
+
 import os
 import asyncio
 import logging
-
 from aiohttp import web
+
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
-    Application,
-    CommandHandler,
-    MessageHandler,
-    ContextTypes,
-    filters
+    Application, CommandHandler, MessageHandler,
+    ContextTypes, filters
 )
+
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
-# ==============================
-# CONFIGURATION
-# ==============================
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("story-bot")
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 SESSION_STRING = os.environ["SESSION_STRING"]
 
-SOURCE_BOT = os.getenv("SOURCE_BOT", "Downloader_Q_Bot")
+ADMIN_ID = int(os.environ["ADMIN_ID"])
+SOURCE_BOT = os.getenv("SOURCE_BOT", "Downloader_Q_Bot").lstrip("@")
 CONTACT_USERNAME = os.getenv("CONTACT_USERNAME", "Jai_goyal001").lstrip("@")
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+# Access list: Admin always has full permissions.
+authorized_users = set()
 
-# Telegram User Client
-client = TelegramClient(
-    StringSession(SESSION_STRING),
-    API_ID,
-    API_HASH
+user_client = TelegramClient(
+    StringSession(SESSION_STRING), API_ID, API_HASH
 )
 
 search_lock = asyncio.Lock()
 
 
-# ==============================
-# OLD BOT SE STORY DETAILS
-# ==============================
+def is_admin(user_id):
+    return user_id == ADMIN_ID
 
-async def get_story_details(story_name):
 
+def has_access(user_id):
+    return is_admin(user_id) or user_id in authorized_users
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "नमस्ते! कहानी खोजने के लिए लिखें:\n"
+        "/search कहानी का नाम"
+    )
+
+
+async def adduser(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+
+    if not is_admin(user.id):
+        await update.message.reply_text("❌ यह Command केवल Admin के लिए है।")
+        return
+
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text(
+            "उपयोग: /adduser TELEGRAM_USER_ID"
+        )
+        return
+
+    new_id = int(context.args[0])
+
+    if new_id == ADMIN_ID:
+        await update.message.reply_text("यह User पहले से Admin है।")
+        return
+
+    authorized_users.add(new_id)
+
+    await update.message.reply_text(
+        f"✅ User {new_id} को Access दे दिया गया।"
+    )
+
+
+async def removeuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("❌ केवल Admin यह कर सकता है।")
+        return
+
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text(
+            "उपयोग: /removeuser TELEGRAM_USER_ID"
+        )
+        return
+
+    remove_id = int(context.args[0])
+    authorized_users.discard(remove_id)
+
+    await update.message.reply_text(
+        f"✅ User {remove_id} का Access हटा दिया गया।"
+    )
+
+
+async def users(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("❌ केवल Admin यह देख सकता है।")
+        return
+
+    if not authorized_users:
+        await update.message.reply_text("अभी कोई Authorized User नहीं है।")
+        return
+
+    result = "\n".join(str(uid) for uid in sorted(authorized_users))
+    await update.message.reply_text("Authorized Users:\n" + result)
+
+
+async def fetch_story_details(query):
     async with search_lock:
+        source = await user_client.get_entity(SOURCE_BOT)
+        event = asyncio.Event()
+        captured = {"text": None}
 
-        source = await client.get_entity(SOURCE_BOT)
+        async def on_message(event_obj):
+            msg = event_obj.message
+            body = (msg.message or "").strip()
 
-        result = asyncio.get_running_loop().create_future()
+            if body:
+                captured["text"] = body
+                event.set()
 
-        async def receive_message(event):
-
-            message = event.message
-            text = (message.message or "").strip()
-
-            if text and not result.done():
-                result.set_result(text)
-
-        client.add_event_handler(
-            receive_message,
-            events.NewMessage(
-                chats=source,
-                incoming=True
-            )
+        user_client.add_event_handler(
+            on_message,
+            events.NewMessage(chats=source, incoming=True)
         )
 
         try:
-
-            await client.send_message(
-                source,
-                story_name
-            )
-
+            await user_client.send_message(source, query)
             try:
-                details = await asyncio.wait_for(
-                    result,
-                    timeout=40
-                )
-
-                return details
-
+                await asyncio.wait_for(event.wait(), timeout=35)
             except asyncio.TimeoutError:
+                return None
 
-                return (
-                    "❌ इस कहानी की जानकारी नहीं मिली।\n"
-                    "कृपया कहानी का नाम दोबारा जाँचें।"
-                )
+            return captured["text"]
 
         finally:
-
-            client.remove_event_handler(receive_message)
-
-
-# ==============================
-# CONTACT BUTTON
-# ==============================
-
-def contact_button():
-
-    keyboard = InlineKeyboardMarkup([
-
-        [
-            InlineKeyboardButton(
-                "📩 Episode लेने के लिए मुझे Message करें",
-                url=f"https://t.me/{CONTACT_USERNAME}"
-            )
-        ]
-
-    ])
-
-    return keyboard
+            user_client.remove_event_handler(on_message)
 
 
-# ==============================
-# START COMMAND
-# ==============================
+async def show_story(update, query):
+    query = query.strip()
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    await update.message.reply_text(
-        "🙏 स्वागत है!\n\n"
-        "कहानी खोजने के लिए लिखें:\n"
-        "/search Garud Warrior"
-    )
-
-
-# ==============================
-# STORY SEARCH
-# ==============================
-
-async def search_story(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    story_name = " ".join(context.args).strip()
-
-    if not story_name:
-
+    if not query:
         await update.message.reply_text(
-            "कहानी का नाम लिखें।\n\n"
             "उदाहरण: /search Garud Warrior"
         )
-
         return
 
     status = await update.message.reply_text(
-        "🔍 कहानी की जानकारी खोजी जा रही है..."
+        "🔎 कहानी की जानकारी खोज रहा हूँ..."
     )
 
     try:
+        details = await fetch_story_details(query)
 
-        details = await get_story_details(story_name)
+        if not details:
+            await status.edit_text(
+                "कहानी की जानकारी नहीं मिली। "
+                "कहानी का नाम जाँचकर फिर कोशिश करें।"
+            )
+            return
+
+        buttons = [
+            [
+                InlineKeyboardButton(
+                    "📩 Episode लेने के लिए मुझे Message करें",
+                    url=f"https://t.me/{CONTACT_USERNAME}"
+                )
+            ]
+        ]
+
+        if has_access(update.effective_user.id):
+            buttons.append(
+                [
+                    InlineKeyboardButton(
+                        "📖 अधिकृत Episodes के लिए Source Bot खोलें",
+                        url=f"https://t.me/{SOURCE_BOT}"
+                    )
+                ]
+            )
 
         await status.edit_text(
             details[:4000],
-            reply_markup=contact_button(),
+            reply_markup=InlineKeyboardMarkup(buttons),
             disable_web_page_preview=True
         )
 
     except Exception:
-
-        logger.exception("Story search failed")
-
+        log.exception("Story search failed")
         await status.edit_text(
-            "❌ अभी जानकारी प्राप्त नहीं हो सकी।"
+            "अभी कहानी की जानकारी प्राप्त नहीं हो सकी। "
+            "कृपया बाद में कोशिश करें।"
         )
 
 
-# ==============================
-# DIRECT STORY NAME SEARCH
-# ==============================
-
-async def normal_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    story_name = (update.message.text or "").strip()
-
-    if not story_name:
-        return
-
-    status = await update.message.reply_text(
-        "🔍 कहानी खोजी जा रही है..."
-    )
-
-    try:
-
-        details = await get_story_details(story_name)
-
-        await status.edit_text(
-            details[:4000],
-            reply_markup=contact_button(),
-            disable_web_page_preview=True
-        )
-
-    except Exception:
-
-        logger.exception("Story search failed")
-
-        await status.edit_text(
-            "❌ जानकारी प्राप्त नहीं हो सकी।"
-        )
+async def search(update, context):
+    await show_story(update, " ".join(context.args))
 
 
-# ==============================
-# RENDER HEALTH CHECK
-# ==============================
+async def plain_text(update, context):
+    text = (update.message.text or "").strip()
+
+    if text and not text.startswith("/"):
+        await show_story(update, text)
+
 
 async def health(request):
+    return web.Response(text="ok")
 
-    return web.Response(text="Story Bot is Online")
 
-
-async def start_web_server():
-
+async def run_health_server():
     app = web.Application()
-
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
 
     runner = web.AppRunner(app)
-
     await runner.setup()
 
     site = web.TCPSite(
-        runner,
-        "0.0.0.0",
-        int(os.getenv("PORT", "10000"))
+        runner, "0.0.0.0", int(os.getenv("PORT", "10000"))
     )
-
     await site.start()
-
     return runner
 
 
-# ==============================
-# MAIN
-# ==============================
-
 async def main():
+    await user_client.start()
+    log.info("Source Telegram account connected")
 
-    await client.start()
-
-    logger.info("Old Telegram Bot connected")
-
-    runner = await start_web_server()
+    runner = await run_health_server()
 
     app = Application.builder().token(BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("search", search_story))
+    app.add_handler(CommandHandler("search", search))
+    app.add_handler(CommandHandler("adduser", adduser))
+    app.add_handler(CommandHandler("removeuser", removeuser))
+    app.add_handler(CommandHandler("users", users))
 
     app.add_handler(
-        MessageHandler(
-            filters.TEXT & ~filters.COMMAND,
-            normal_message
-        )
+        MessageHandler(filters.TEXT & ~filters.COMMAND, plain_text)
     )
 
     await app.initialize()
     await app.start()
     await app.updater.start_polling()
 
-    logger.info("Story Details Bot started")
+    log.info("Story Bot started")
 
     try:
-
         await asyncio.Event().wait()
-
     finally:
-
         await app.updater.stop()
         await app.stop()
         await app.shutdown()
-
         await runner.cleanup()
-
-        await client.disconnect()
+        await user_client.disconnect()
 
 
 if __name__ == "__main__":
-
     asyncio.run(main())
