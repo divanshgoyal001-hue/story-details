@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: story-details-bot
+    runtime: python
+    plan: free
+
+    buildCommand: pip install -r requirements.txt
+
+    startCommand: python bot.py
+
+    healthCheckPath: /health
+
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+
+      - key: API_ID
+        sync: false
+
+      - key: API_HASH
+        sync: false
+
+      - key: SESSION_STRING
+        sync: false
+
+      - key: SOURCE_BOT
+        value: Downloader_Q_Bot
+
+      - key: CONTACT_USERNAME
+        value: Jai_goyal001
